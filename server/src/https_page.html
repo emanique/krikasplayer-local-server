@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="pt">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KriKas Player: ligação segura</title>
+<style>
+  :root { color-scheme: dark }
+  body { margin: 0; padding: 2rem 1.25rem 4rem; background: #17121c; color: #fff4e6; font: 1rem/1.55 system-ui, sans-serif }
+  main { max-width: 42rem; margin: 0 auto }
+  h1 { font-size: 1.7rem; line-height: 1.2 } h2 { margin: 2rem 0 .3rem; font-size: 1.1rem; color: #ff8a1f }
+  a.button { display: inline-block; margin: .5rem 0; padding: .8rem 1.4rem; border-radius: .9rem; background: #ff8a1f; color: #17121c; font-weight: 700; text-decoration: none }
+  a { color: #ffb066 } code { overflow-wrap: anywhere; font-size: .85rem } p, li { max-width: 65ch }
+</style>
+<main>
+  <h1>Ligação segura a este servidor</h1>
+  <p>Instale o certificado deste servidor uma vez em cada aparelho. Depois disso, <a href="{address}">{address}</a> abre sem avisos. As apps KriKas Player não precisam deste passo.</p>
+  <a class="button" href="/https/ca.crt">Descarregar o certificado</a>
+  <p>Só vale para endereços da rede local e para o nome {domain}. Não serve para outros sites.</p>
+
+  <h2>Windows</h2>
+  <p>Abra o ficheiro, escolha Instalar certificado, Utilizador actual, Colocar todos os certificados no seguinte arquivo, Autoridades de certificação de raiz fidedigna. Reinicie o browser.</p>
+  <h2>Android</h2>
+  <p>Definições, Segurança, Encriptação e credenciais, Instalar um certificado, Certificado da AC. Escolha o ficheiro descarregado. Os nomes mudam um pouco conforme a marca.</p>
+  <h2>iPhone e iPad</h2>
+  <p>Abra esta página no Safari e descarregue. Em Definições, Geral, VPN e gestão de dispositivos, instale o perfil. Depois, em Geral, Informações, Definições de confiança de certificados, ligue-o.</p>
+  <h2>Mac</h2>
+  <p>Abra o ficheiro no Acesso a Porta-chaves, faça duplo clique no certificado e, em Confiança, escolha Confiar sempre.</p>
+  <h2>Smart TV</h2>
+  <p>O browser das TVs não costuma aceitar certificados. Use o endereço http ou a app.</p>
+
+  <h2>Confirmar que é o certificado certo</h2>
+  <p>A impressão digital SHA-256 que o aparelho mostra tem de ser igual a esta, e à que o servidor escreve no fim da instalação:</p>
+  <code>{fingerprint}</code>
+</main>
+</html>
