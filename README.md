@@ -80,11 +80,28 @@ Solid lines are used while you watch; dotted lines are code shared when each pro
 | Works without a central server | ✅ | ✅ | ✅ | |
 | Finds the central server on the network | ✅ | ✅ | ✅ | comes from it |
 | MyPlaylist: the films the server keeps, in every account | ✅ | ✅ | ✅ | ✅ |
-| Continue Watching uses the source the server already has | ✅ | ✅ | ✅ | ✅ |
+| Continue Watching: same source and same minute on any screen of the account | ✅ | ✅ | ✅ | ✅ |
+| Accounts and profiles kept by your own server | ✅ | ✅ | ✅ | ✅ |
+| Live TV with programme guide (IPTV), from the central server | ✅ | ✅ | ✅ | ✅ |
 | Server Config: dashboard, cache and settings | ✅ | ✅ | ✅ | ✅ |
 | Live Portuguese subtitles, made by the central server | ✅ | ✅ | ✅ | ✅ |
 | Video converted by the central server when needed | ✅ | ✅ | ✅ | ✅ |
 | Updates | by itself | by itself | by itself | with the server |
+
+## 🚀 Install and uninstall
+
+**There is nothing to install from here to watch films.** This server comes inside the apps and is the base of the central server, so it is installed, updated and removed together with them:
+
+| You want | Install | Uninstall |
+| --- | --- | --- |
+| To watch on a Windows computer | [Windows App](https://github.com/emanique/krikasplayer-app-windows#-install) | [Remove it](https://github.com/emanique/krikasplayer-app-windows#%EF%B8%8F-uninstall) |
+| To watch on a phone or tablet | [Android App](https://github.com/emanique/krikasplayer-app-android#-install) | [Remove it](https://github.com/emanique/krikasplayer-app-android#%EF%B8%8F-uninstall) |
+| To watch on a TV | [Android TV App](https://github.com/emanique/krikasplayer-app-androidtv#-install) | [Remove it](https://github.com/emanique/krikasplayer-app-androidtv#%EF%B8%8F-uninstall) |
+| One server for the whole house | [Central Server](https://github.com/emanique/krikasplayer-central-server#-install) | [Remove it](https://github.com/emanique/krikasplayer-central-server#%EF%B8%8F-uninstall) |
+
+The files in [Releases](https://github.com/emanique/krikasplayer-local-server/releases/latest) are libraries for building the Android apps. They do not open by themselves.
+
+> **🇵🇹 Português:** daqui não se instala nada para ver filmes. Este servidor vem dentro das apps e do servidor central, e sai quando eles se desinstalam. Os passos estão nas ligações da tabela.
 
 ## 🔗 How each project uses it
 
