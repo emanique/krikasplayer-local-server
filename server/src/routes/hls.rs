@@ -1,4 +1,4 @@
-use crate::routes::compat;
+use crate::routes::{compat, direct};
 use crate::state::AppState;
 use axum::{
     Json,
@@ -78,6 +78,12 @@ pub async fn probe_by_url(
         return channel;
     }
     let media_url = normalize_media_url(&media_url, &state.base_url);
+    if let Some((id, link)) = direct::remember(&media_url) {
+        return match link.probe().await {
+            Ok(probe) => Json(stremio_probe_json(&id, 0, &probe)).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, format!("Probe failed: {e}")).into_response(),
+        };
+    }
     let (info_hash, requested_idx) = match compat::parse_media_url(&media_url) {
         Ok(parts) => parts,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
@@ -147,6 +153,9 @@ pub async fn master_playlist_by_url(
         return channel;
     }
     let media_url = normalize_media_url(&media_url, &state.base_url);
+    if let Some((id, link)) = direct::remember(&media_url) {
+        return direct_master_playlist(&id, &link, raw_query.as_deref()).await;
+    }
     let (info_hash, requested_idx) = match compat::parse_media_url(&media_url) {
         Ok(parts) => parts,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
@@ -211,6 +220,23 @@ pub async fn master_playlist_by_url(
         .into_response()
 }
 
+async fn direct_master_playlist(id: &str, link: &direct::DirectLink, query: Option<&str>) -> Response {
+    let probe = match link.probe().await {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Probe failed: {e}")).into_response(),
+    };
+    let playlist =
+        enginefs::hls::HlsEngine::get_master_playlist(&probe, id, 0, "", query.unwrap_or(""), &[]);
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+            (axum::http::header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+        ],
+        playlist,
+    )
+        .into_response()
+}
+
 pub async fn get_master_playlist(
     State(state): State<AppState>,
     Path((info_hash, file_idx)): Path<(String, usize)>,
@@ -218,6 +244,9 @@ pub async fn get_master_playlist(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Response {
     let request_start = std::time::Instant::now();
+    if let Some(link) = direct::find(&info_hash) {
+        return direct_master_playlist(&info_hash, &link, raw_query.as_deref()).await;
+    }
     let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
         Ok(e) => e,
         Err(e) => {
@@ -370,26 +399,33 @@ async fn get_stream_playlist(
     playlist_name: String,
     raw_query: Option<String>,
 ) -> Response {
-    let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
-        Ok(e) => e,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
-            )
-                .into_response();
+    let probe = if let Some(link) = direct::find(&info_hash) {
+        match link.probe().await {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
         }
-    };
+    } else {
+        let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
+            Ok(e) => e,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to load engine: {}", e),
+                )
+                    .into_response();
+            }
+        };
 
-    state
-        .stream_engine()
-        .refresh_hls_playback(&info_hash, file_idx, "hls-stream-playlist")
-        .await;
+        state
+            .stream_engine()
+            .refresh_hls_playback(&info_hash, file_idx, "hls-stream-playlist")
+            .await;
 
-    let stream_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
-    let probe = match engine.get_probe_result(file_idx, &stream_url).await {
-        Ok(p) => p,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        let stream_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
+        match engine.get_probe_result(file_idx, &stream_url).await {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     };
 
     let segment_base_url = "./";
@@ -449,16 +485,6 @@ async fn get_segment_inner(
     raw_query: Option<String>,
 ) -> Response {
     let request_start = std::time::Instant::now();
-    let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
-        Ok(e) => e,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
-            )
-                .into_response();
-        }
-    };
 
     // Parse segment type from filename
     // Video: "0.ts", "1.ts", etc.
@@ -480,39 +506,57 @@ async fn get_segment_inner(
         }
     };
 
-    state
-        .stream_engine()
-        .refresh_hls_playback(&info_hash, file_idx, "hls-segment")
-        .await;
-
-    let stream_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
-
-    // Use local file path only if the file is fully downloaded.
-    // If not fully downloaded, stream via HTTP loopback to trigger piece downloading on demand.
-    let is_fully_downloaded = if engine.handle.manages_playback_lifecycle() {
-        engine.handle.is_file_complete(file_idx).await
+    let (transcode_input_path, probe) = if let Some(link) = direct::find(&info_hash) {
+        match link.probe().await {
+            Ok(p) => (link.url.clone(), p),
+            Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        }
     } else {
-        let stats = engine.handle.stats().await;
-        stats
-            .files
-            .get(file_idx)
-            .map(|f| f.progress >= 0.99)
-            .unwrap_or(false)
-    };
+        let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
+            Ok(e) => e,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to load engine: {}", e),
+                )
+                    .into_response();
+            }
+        };
 
-    let transcode_input_path = if is_fully_downloaded {
-        engine
-            .handle
-            .get_file_path(file_idx)
-            .await
-            .unwrap_or_else(|| stream_url.clone())
-    } else {
-        stream_url.clone()
-    };
+        state
+            .stream_engine()
+            .refresh_hls_playback(&info_hash, file_idx, "hls-segment")
+            .await;
 
-    let probe = match engine.get_probe_result(file_idx, &stream_url).await {
-        Ok(p) => p,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        let stream_url = hls_stream_url(&state.base_url, &info_hash, file_idx);
+
+        // Use local file path only if the file is fully downloaded.
+        // If not fully downloaded, stream via HTTP loopback to trigger piece downloading on demand.
+        let is_fully_downloaded = if engine.handle.manages_playback_lifecycle() {
+            engine.handle.is_file_complete(file_idx).await
+        } else {
+            let stats = engine.handle.stats().await;
+            stats
+                .files
+                .get(file_idx)
+                .map(|f| f.progress >= 0.99)
+                .unwrap_or(false)
+        };
+
+        let transcode_input_path = if is_fully_downloaded {
+            engine
+                .handle
+                .get_file_path(file_idx)
+                .await
+                .unwrap_or_else(|| stream_url.clone())
+        } else {
+            stream_url.clone()
+        };
+
+        match engine.get_probe_result(file_idx, &stream_url).await {
+            Ok(p) => (transcode_input_path, p),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     };
 
     let segments = enginefs::hls::HlsEngine::get_segments(probe.duration);
@@ -1060,14 +1104,11 @@ fn hls_v2_segment_alias(resource: &str) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // Continuous transcoding ahead of playback:
-// - while the torrent is still downloading, convert at 1.1x real time;
-// - once the file is complete, convert as fast as possible (bounded look-ahead);
+// - convert as fast as the source arrives (bounded look-ahead);
 // - stop 10 s after the player's last request and delete the temporary segments.
 // Converted segments live only in a temporary folder, never in the torrent cache.
 // ---------------------------------------------------------------------------
 
-const PREFETCH_SEGMENT_SECS: f64 = 4.0;
-const PREFETCH_PACE: f64 = 1.1;
 const PREFETCH_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 const PREFETCH_MAX_AHEAD: usize = 75; // about 5 minutes of video
 
@@ -1200,7 +1241,6 @@ async fn prefetch_worker(
 ) {
     let dir = prefetch_dir(&key);
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let started = std::time::Instant::now();
     let mut k = start;
     tracing::info!(%key, start, "HLS continuous transcoding started");
     loop {
@@ -1235,36 +1275,8 @@ async fn prefetch_worker(
             continue;
         }
 
-        let complete = match state.stream_engine().get_or_add_engine(&info_hash).await {
-            Ok(engine) => {
-                if engine.handle.manages_playback_lifecycle() {
-                    engine.handle.is_file_complete(file_idx).await
-                } else {
-                    engine
-                        .handle
-                        .stats()
-                        .await
-                        .files
-                        .get(file_idx)
-                        .map(|f| f.progress >= 0.99)
-                        .unwrap_or(false)
-                }
-            }
-            Err(_) => false,
-        };
-        // Downloading: no fixed pace. The next segment is converted as soon as its source pieces
+        // No fixed pace. The next segment is converted as soon as its source pieces
         // arrive (the loopback read waits for them), so transcoding follows the download.
-        if false && !complete {
-            // (old) 1.1x real time while the torrent is still downloading.
-            let due = std::time::Duration::from_secs_f64(
-                (k - start) as f64 * PREFETCH_SEGMENT_SECS / PREFETCH_PACE,
-            );
-            if let Some(wait) = due.checked_sub(started.elapsed()) {
-                tokio::time::sleep(wait.min(std::time::Duration::from_secs(1))).await;
-                continue;
-            }
-        }
-
         let name = prefetch_segment_name(&kind, k);
         let path = dir.join(&name);
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {

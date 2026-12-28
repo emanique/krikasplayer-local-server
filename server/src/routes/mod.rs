@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod casting;
 pub mod compat;
+pub mod direct;
 pub mod downloader;
 pub mod engine;
 pub mod ftp;

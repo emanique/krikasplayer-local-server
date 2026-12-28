@@ -45,6 +45,9 @@ const RESET_LASTS: Duration = Duration::from_secs(60 * 60);
 const EXPORT_LASTS: Duration = Duration::from_secs(10 * 60);
 /// Where the code to choose a new password is written: whoever reads it runs this server.
 const RESET_FILE: &str = "krikasplayer-password-reset.txt";
+/// Films and episodes whose last source is kept, and the most each one may take.
+const MAX_SOURCES: usize = 1000;
+const MAX_SOURCE: usize = 16 * 1024;
 const LIBRARY: &str = "libraryItem";
 
 #[derive(Debug)]
@@ -117,6 +120,9 @@ struct Belongings {
     /// What was liked, by id.
     #[serde(default)]
     ratings: BTreeMap<String, String>,
+    /// The source played last for each film or episode, on any device: when (ms), and what the player said of it.
+    #[serde(default)]
+    sources: BTreeMap<String, (i64, Value)>,
 }
 
 #[derive(Default)]
@@ -837,6 +843,30 @@ impl Accounts {
         Ok(json!({ "status": self.belongings(&mut store, &user.id).ratings.get(id) }))
     }
 
+    fn save_source(&self, body: &Value) -> Answer {
+        let (video, source) = (text(body, "videoId"), &body["source"]);
+        if video.is_empty() || video.len() > 500 || !source.is_object() || source.to_string().len() > MAX_SOURCE {
+            return refuse(REFUSED, "This source cannot be kept.");
+        }
+        let mut store = self.lock();
+        let user = Self::user_of(&store, text(body, "authKey"))?;
+        let sources = &mut self.belongings(&mut store, &user.id).sources;
+        sources.insert(video.to_owned(), (Utc::now().timestamp_millis(), source.clone()));
+        while sources.len() > MAX_SOURCES {
+            let Some(oldest) = sources.iter().min_by_key(|(_, (at, _))| *at).map(|(id, _)| id.clone()) else { break };
+            sources.remove(&oldest);
+        }
+        self.save_belongings(&mut store, &user.id)?;
+        success()
+    }
+
+    fn last_source(&self, body: &Value) -> Answer {
+        let mut store = self.lock();
+        let user = Self::user_of(&store, text(body, "authKey"))?;
+        let found = self.belongings(&mut store, &user.id).sources.get(text(body, "videoId"));
+        Ok(json!({ "source": found.map(|(_, source)| source) }))
+    }
+
     fn export(&self, body: &Value) -> Answer {
         let mut store = self.lock();
         let user = Self::user_of(&store, text(body, "authKey"))?;
@@ -859,6 +889,13 @@ impl Accounts {
         match method {
             "register" => self.register(body),
             "login" => self.login(body),
+            // How the apps change profile: they already have the key, and ask whose it is.
+            "loginWithToken" => {
+                let key = text(body, "token");
+                let store = self.lock();
+                let user = Self::user_of(&store, key)?;
+                Ok(json!({ "authKey": key, "user": Self::describe(&store, &user) }))
+            }
             "changePassword" => self.change_password(body),
             "requestPasswordReset" => self.ask_reset(body),
             "resetPassword" => self.reset(body),
@@ -882,6 +919,8 @@ impl Accounts {
             "addonCollectionGet" => self.addons_get(body),
             "addonCollectionSet" => self.addons_set(body),
             "datastoreMeta" | "datastoreGet" | "datastorePut" => self.library(method, body),
+            "saveLastSource" => self.save_source(body),
+            "getLastSource" => self.last_source(body),
             "dataExport" => self.export(body),
             "importData" => self.import_file(body),
             "premiumPrefs/saveCatalogWeights" => {
@@ -1098,6 +1137,10 @@ mod tests {
         let entered = call(&accounts, "premiumPrefs/authenticateProfile", enter("1234"));
         assert_eq!(entered["user"]["parent_id"], user["_id"]);
         let rui = entered["authKey"].as_str().unwrap();
+        // The apps go in with the key alone, and an unknown one opens nothing.
+        let opened = call(&accounts, "loginWithToken", json!({ "token": rui }));
+        assert_eq!((&opened["authKey"], &opened["user"]["_id"]), (&json!(rui), &json!(id)));
+        refused(&accounts, "loginWithToken", json!({ "token": "other" }));
         let list = |key: &str| call(&accounts, "addonCollectionGet", json!({ "authKey": key }));
 
         // The profile removes and adds: only its own list changes.
@@ -1158,6 +1201,24 @@ mod tests {
         for method in ["premiumPrefs/authenticateProfile", "premiumPrefs/setProfileAddons", "premiumPrefs/updateProfile", "premiumPrefs/deleteProfile"] {
             assert_eq!(refused(&accounts, method, json!({ "authKey": ana, "profileId": id, "pin": "", "addons": [] })), NO_USER);
         }
+    }
+
+    #[test]
+    fn the_last_source_goes_with_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::new(dir.path());
+        let ana = sign_up(&accounts, "ana@example.com");
+        let eva = sign_up(&accounts, "eva@example.com");
+        let save = |link: &str| json!({ "authKey": ana, "videoId": "tt1:1:2", "source": { "link": link } });
+        call(&accounts, "saveLastSource", save("phone"));
+        call(&accounts, "saveLastSource", save("tv"));
+        let last = |accounts: &Accounts, key: &str, video: &str| {
+            call(accounts, "getLastSource", json!({ "authKey": key, "videoId": video }))["source"].clone()
+        };
+        assert_eq!(last(&Accounts::new(dir.path()), &ana, "tt1:1:2"), json!({ "link": "tv" }));
+        assert_eq!(last(&accounts, &ana, "tt1:1:3"), Value::Null);
+        assert_eq!(last(&accounts, &eva, "tt1:1:2"), Value::Null);
+        refused(&accounts, "saveLastSource", save(&"x".repeat(MAX_SOURCE)));
     }
 
     #[test]
