@@ -57,11 +57,14 @@ mod central_subs;
 mod diagnostics;
 mod ffmpeg_setup;
 mod accounts;
+mod guard;
 mod https;
 mod iptv;
 mod local_addon;
 mod myplaylist;
+mod passing;
 mod resume;
+mod outbound;
 mod package_update;
 mod routes;
 mod server_addons;
@@ -195,7 +198,7 @@ fn first_cache_size(wanted: f64, free: Option<u64>) -> f64 {
 
 /// Asked of the folder itself: the list of disks does not show an app's own folder on Android.
 #[cfg(unix)]
-fn free_space(dir: &std::path::Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
@@ -210,7 +213,7 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_space(dir: &std::path::Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &std::path::Path) -> Option<u64> {
     routes::stream::available_space_for_path(dir)
 }
 
@@ -812,6 +815,7 @@ fn connectable_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    outbound::set_own_port(state.http_addr.port());
     fn peer_from_request(req: &axum::extract::Request) -> Option<SocketAddr> {
         req.extensions()
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
@@ -971,6 +975,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NOT_FOUND }))
         .fallback(fallback_handler)
         .method_not_allowed_fallback(method_not_allowed_handler)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
                 tracing::info_span!(

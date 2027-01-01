@@ -667,6 +667,33 @@ async fn playing_file(state: &AppState, hash: &str) -> Option<usize> {
     files.next().filter(|_| files.next().is_none())
 }
 
+/// An add-on may run on this same computer, so a program here may be asked too. What it answers is
+/// only handed over when it is a subtitle.
+async fn ask_subtitle(from: &str, timeout: std::time::Duration) -> Option<String> {
+    use crate::outbound::{ThisComputer, send};
+    let url = url::Url::parse(from).ok()?;
+    let answer = send(reqwest::Method::GET, url, axum::http::HeaderMap::new(), Some(timeout), ThisComputer::Allowed)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "a subtitle could not be fetched"))
+        .ok()?;
+    if !answer.status().is_success() {
+        return None;
+    }
+    let text = answer.text().await.ok()?;
+    is_subtitle(&text).then_some(text)
+}
+
+fn is_subtitle(text: &str) -> bool {
+    let start = text.trim_start_matches('\u{feff}').trim_start();
+    let microdvd = start.strip_prefix('{').and_then(|rest| rest.split_once("}{"));
+    start.is_empty()
+        || start.starts_with("WEBVTT")
+        || start.starts_with("[Script Info]")
+        || text.contains("-->")
+        || text.contains("Dialogue:")
+        || microdvd.is_some_and(|(frame, _)| frame.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Text of the subtitle at `from`, kept on the server with the film being played.
 pub async fn shared_subtitle(state: &AppState, from: &str, hash_hint: Option<&str>) -> Option<String> {
     if !(from.starts_with("http://") || from.starts_with("https://")) {
@@ -674,9 +701,7 @@ pub async fn shared_subtitle(state: &AppState, from: &str, hash_hint: Option<&st
     }
     // Live subtitles change every few seconds and are not kept.
     if from.contains("/central-live/") {
-        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
-        let resp = client.get(from).send().await.ok()?;
-        return if resp.status().is_success() { resp.text().await.ok() } else { None };
+        return ask_subtitle(from, std::time::Duration::from_secs(30)).await;
     }
     let root = cache_root(state).await;
     let films = {
@@ -702,12 +727,7 @@ pub async fn shared_subtitle(state: &AppState, from: &str, hash_hint: Option<&st
             }
         }
     }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().ok()?;
-    let resp = client.get(from).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let text = resp.text().await.ok()?;
+    let text = ask_subtitle(from, std::time::Duration::from_secs(60)).await?;
     // Do not keep notices ("translation in progress", errors): a real subtitle has many cues.
     if text.len() > 8_000_000 || (text.matches("-->").count() + text.matches("\nDialogue:").count()) < 10 {
         return Some(text);

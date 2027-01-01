@@ -11,6 +11,7 @@ use tracing::debug;
 pub mod backend;
 pub mod cache;
 pub mod disk_cache;
+pub mod passing;
 pub mod engine;
 pub mod files;
 pub mod hls;

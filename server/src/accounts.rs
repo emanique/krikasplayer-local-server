@@ -13,7 +13,7 @@ use rand::RngCore;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path as UrlPath, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path as UrlPath, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -48,6 +49,11 @@ const RESET_FILE: &str = "krikasplayer-password-reset.txt";
 /// Films and episodes whose last source is kept, and the most each one may take.
 const MAX_SOURCES: usize = 1000;
 const MAX_SOURCE: usize = 16 * 1024;
+/// How long a device may manage the server after it last showed a session.
+const KNOWN_LASTS: u64 = 7 * 24 * 60 * 60;
+/// How old the note of a device gets before it is written again.
+const KNOWN_AGAIN: u64 = 60 * 60;
+const KNOWN_FILE: &str = "devices.json";
 const LIBRARY: &str = "libraryItem";
 
 #[derive(Debug)]
@@ -139,10 +145,16 @@ pub struct Accounts {
     reset_file: PathBuf,
     default_addons: Vec<Value>,
     store: Mutex<Store>,
+    /// Devices that showed a session, and when (seconds).
+    known: Mutex<HashMap<IpAddr, u64>>,
 }
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -223,11 +235,47 @@ impl Accounts {
             Err(_) => {}
         }
         let default_addons = serde_json::from_slice(&stremio_official_addons::get_addons_string()).unwrap_or_default();
-        Self { dir, reset_file, default_addons, store: Mutex::new(store) }
+        let known = std::fs::read(dir.join(KNOWN_FILE)).ok().and_then(|c| serde_json::from_slice(&c).ok()).unwrap_or_default();
+        Self { dir, reset_file, default_addons, store: Mutex::new(store), known: Mutex::new(known) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the device at this address may manage the server: it showed a session not long ago,
+    /// or there is no account here yet.
+    pub fn knows(&self, device: IpAddr) -> bool {
+        if self.lock().index.users.is_empty() {
+            return true;
+        }
+        let known = self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        known.get(&device.to_canonical()).is_some_and(|at| seconds().saturating_sub(*at) < KNOWN_LASTS)
+    }
+
+    /// Notes the device that made a call with a good session, and forgets the one that signed out.
+    fn note_device(&self, device: IpAddr, method: &str, body: &Value, result: &Value) {
+        let signed_in = [&body["authKey"], &body["authToken"], &result["authKey"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .any(|key| Self::user_of(&self.lock(), key).is_ok());
+        let (device, now) = (device.to_canonical(), seconds());
+        let mut known = self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if signed_in {
+            if known.get(&device).is_some_and(|at| now.saturating_sub(*at) < KNOWN_AGAIN) {
+                return;
+            }
+            known.insert(device, now);
+        } else if method != "logout" || known.remove(&device).is_none() {
+            return;
+        }
+        known.retain(|_, at| now.saturating_sub(*at) < KNOWN_LASTS);
+        let saved = serde_json::to_vec(&*known)
+            .map_err(std::io::Error::from)
+            .and_then(|content| write_private(&self.dir.join(KNOWN_FILE), &content));
+        if let Err(error) = saved {
+            tracing::warn!(%error, "the devices in use could not be saved");
+        }
     }
 
     fn save_index(&self, store: &Store) -> Result<(), Refusal> {
@@ -996,7 +1044,7 @@ pub fn router() -> Router<AppState> {
 
 /// The body of a call. The players send it without saying that it is JSON, so what keeps the pages
 /// of other sites out is their `Origin`: the web player is always on this same address.
-struct Asked(Value);
+struct Asked(Value, Option<IpAddr>);
 
 impl<S: Send + Sync> FromRequest<S> for Asked {
     type Rejection = StatusCode;
@@ -1011,15 +1059,23 @@ impl<S: Send + Sync> FromRequest<S> for Asked {
                 return Err(StatusCode::FORBIDDEN);
             }
         }
+        let device = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip());
         let body = Bytes::from_request(request, state).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        serde_json::from_slice(&body).map(Asked).map_err(|_| StatusCode::BAD_REQUEST)
+        serde_json::from_slice(&body).map(|body| Asked(body, device)).map_err(|_| StatusCode::BAD_REQUEST)
     }
 }
 
-async fn handle(State(state): State<AppState>, UrlPath(method): UrlPath<String>, Asked(body): Asked) -> Json<Value> {
+async fn handle(State(state): State<AppState>, UrlPath(method): UrlPath<String>, Asked(body, device): Asked) -> Json<Value> {
     let accounts: Arc<Accounts> = state.accounts.clone();
     // Files and passwords take time: not on the threads that serve the films.
-    let answer = tokio::task::spawn_blocking(move || accounts.answer(&method, &body)).await;
+    let answer = tokio::task::spawn_blocking(move || {
+        let answer = accounts.answer(&method, &body);
+        if let (Some(device), Ok(result)) = (device, &answer) {
+            accounts.note_device(device, &method, &body, result);
+        }
+        answer
+    })
+    .await;
     Json(match answer {
         Ok(Ok(result)) => json!({ "result": result }),
         Ok(Err(Refusal(code, message))) => json!({ "error": { "message": message, "code": code } }),
@@ -1028,7 +1084,7 @@ async fn handle(State(state): State<AppState>, UrlPath(method): UrlPath<String>,
 }
 
 /// These two answer without `result` around, as the service that the players used before did.
-async fn rate(State(state): State<AppState>, Asked(body): Asked) -> Response {
+async fn rate(State(state): State<AppState>, Asked(body, _): Asked) -> Response {
     let accounts = state.accounts.clone();
     plain(tokio::task::spawn_blocking(move || accounts.rate(&body)).await)
 }
@@ -1083,6 +1139,25 @@ mod tests {
 
     fn item(id: &str, day: u32) -> Value {
         json!({ "_id": id, "_mtime": format!("2026-01-{day:02}T00:00:00Z"), "state": { "timeOffset": day } })
+    }
+
+    #[test]
+    fn a_device_is_known_while_it_has_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::new(dir.path());
+        let (here, there): (IpAddr, IpAddr) = ("192.0.2.7".parse().unwrap(), "192.0.2.8".parse().unwrap());
+        assert!(accounts.knows(here), "a server without accounts has nobody to ask");
+        let register = json!({ "email": "ana@example.com", "password": "secret1" });
+        let made = accounts.answer("register", &register).unwrap();
+        accounts.note_device(here, "register", &register, &made);
+        assert!(accounts.knows(here) && !accounts.knows(there));
+        accounts.note_device(there, "getUser", &json!({ "authKey": "wrong" }), &Value::Null);
+        assert!(!accounts.knows(there));
+        assert!(Accounts::new(dir.path()).knows(here), "kept after a restart");
+        let logout = json!({ "authKey": made["authKey"] });
+        let out = accounts.answer("logout", &logout).unwrap();
+        accounts.note_device(here, "logout", &logout, &out);
+        assert!(!accounts.knows(here));
     }
 
     #[test]

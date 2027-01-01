@@ -57,9 +57,12 @@ pub fn router() -> Router<AppState> {
 async fn resolve_path(url: &str) -> Result<PathBuf, StatusCode> {
     if url.starts_with("http://") || url.starts_with("https://") {
         tracing::info!("Downloading archive from URL: {}", url);
-        let response = reqwest::get(url).await.map_err(|e| {
+        let address = url::Url::parse(url).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let headers = axum::http::HeaderMap::new();
+        let here = crate::outbound::ThisComputer::Refused;
+        let response = crate::outbound::send(reqwest::Method::GET, address, headers, None, here).await.map_err(|e| {
             tracing::error!("Failed to fetch URL {}: {}", url, e);
-            StatusCode::BAD_REQUEST
+            e.status()
         })?;
 
         if !response.status().is_success() {
@@ -96,13 +99,8 @@ async fn resolve_path(url: &str) -> Result<PathBuf, StatusCode> {
         tracing::info!("Downloaded {} to {:?}", url, path);
         Ok(path)
     } else {
-        let path = PathBuf::from(url);
-        if !path.exists() {
-            // It might be a valid local path for some setups, but we generally expect existence
-            // For torrent relative paths, this function is used by 'create' which assumes local or http.
-            return Err(StatusCode::NOT_FOUND);
-        }
-        Ok(path)
+        // Never a file of this computer: whoever asks is anyone in the network.
+        Err(StatusCode::BAD_REQUEST)
     }
 }
 
@@ -577,7 +575,8 @@ async fn stream_file(
     // 5. Build Response
     let mime = mime_guess::from_path(file_path_in_archive).first_or_octet_stream();
     let mut builder = Response::builder()
-        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CONTENT_TYPE, crate::outbound::safe_type(mime.as_ref()))
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes")
         .header("transferMode.dlna.org", compat::DLNA_TRANSFER_MODE)
         .header("contentFeatures.dlna.org", compat::DLNA_CONTENT_FEATURES)

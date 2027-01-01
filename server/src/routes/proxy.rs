@@ -1,12 +1,13 @@
+use crate::outbound::{self, ThisComputer};
 use crate::state::AppState;
 use axum::{
     Router,
     extract::{Path, Query},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    response::IntoResponse,
     routing::any,
 };
-use reqwest::{Client, Method};
+use reqwest::Method;
 use std::collections::HashMap;
 use url::Url;
 
@@ -94,12 +95,7 @@ pub async fn proxy_handler(
         url.set_query(Some(&q));
     }
 
-    let client = Client::builder()
-        .danger_accept_invalid_certs(true) // Parity with rejectUnauthorized: false
-        .build()
-        .unwrap();
-
-    let mut req_builder = client.request(method, url.clone());
+    let mut asked = HeaderMap::new();
 
     // Forward standard headers
     let allowed_req_headers = [
@@ -115,22 +111,26 @@ pub async fn proxy_handler(
 
     for name in allowed_req_headers {
         if let Some(value) = headers.get(name) {
-            req_builder = req_builder.header(name, value);
+            asked.insert(name, value.clone());
         }
     }
 
     // Apply custom headers from query params (Core format)
     for (name, value) in custom_headers {
-        req_builder = req_builder.header(name, value);
+        if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) {
+            asked.insert(name, value);
+        }
     }
 
-    let response = match req_builder.send().await {
+    let response = match outbound::send(method, url, asked, None, ThisComputer::Refused).await {
         Ok(resp) => resp,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Proxy error: {}", e)).into_response(),
+        Err(e) => return (e.status(), format!("Proxy error: {e}")).into_response(),
     };
+    // Where the redirections ended: the parts of a playlist are relative to it.
+    let url = response.url().clone();
 
     let status = response.status();
-    let mut res_builder = Response::builder().status(status);
+    let mut answer = HeaderMap::new();
 
     let allowed_res_headers = [
         "accept-ranges",
@@ -148,20 +148,33 @@ pub async fn proxy_handler(
     let res_headers = response.headers().clone();
     for name in allowed_res_headers {
         if let Some(value) = res_headers.get(name) {
-            res_builder = res_builder.header(name, value);
+            answer.insert(name, value.clone());
         }
     }
 
     // Apply custom response headers (Core format)
     for (name, value) in custom_response_headers {
-        res_builder = res_builder.header(name, value);
+        if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value))
+            && (allowed_res_headers.contains(&name.as_str())
+                || [header::CONTENT_DISPOSITION, header::CACHE_CONTROL].contains(&name))
+        {
+            answer.insert(name, value);
+        }
     }
 
     // CORS headers
-    res_builder = res_builder
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
+    answer.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    answer.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    answer.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+
+    // A page that came through here would be part of the web player, session included.
+    let kind = answer.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    if let Ok(kind) = HeaderValue::try_from(outbound::safe_type(&kind)) {
+        answer.insert(header::CONTENT_TYPE, kind);
+    }
+    for (name, value) in outbound::HARMLESS {
+        answer.insert(name, HeaderValue::from_static(value));
+    }
 
     let content_type = res_headers
         .get(header::CONTENT_TYPE)
@@ -177,17 +190,16 @@ pub async fn proxy_handler(
         // then add rewriting if segments fail.
         let body = response.text().await.unwrap_or_default();
         let rewritten = rewrite_playlist(&body, &url);
-        return res_builder
-            .body(axum::body::Body::from(rewritten))
-            .unwrap()
-            .into_response();
+        // The list is not as long as it was before.
+        for length in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::TRANSFER_ENCODING] {
+            answer.remove(length);
+        }
+        answer.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.apple.mpegurl"));
+        return (status, answer, rewritten.into_bytes()).into_response();
     }
 
     let stream = response.bytes_stream();
-    res_builder
-        .body(axum::body::Body::from_stream(stream))
-        .unwrap()
-        .into_response()
+    (status, answer, axum::body::Body::from_stream(stream)).into_response()
 }
 
 fn rewrite_playlist(body: &str, base_url: &Url) -> String {

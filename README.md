@@ -131,6 +131,8 @@ The files in [Releases](https://github.com/emanique/krikasplayer-local-server/re
 
 The first cache size is never more than half of the free disk, and a saved one never changes. In an app, whatever goes further is turned on by the app, when the person chooses it. `--data-dir FOLDER` keeps settings and cache together in one folder.
 
+**Little space:** a film larger than the free disk still plays to the end, because only the part being watched is kept. **Cache off (size 0):** a film plays and is deleted some minutes after it is left; the position stays in the account, so it goes on later from where it stopped. Pinned films always stay.
+
 The installers, web player and subtitle scripts are in the central server's repository.
 
 ## 🛠️ Build and test

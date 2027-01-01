@@ -600,6 +600,11 @@ impl LibtorrentBackend {
     }
 }
 
+/// Those of `trackers` that are not in `known`.
+pub(crate) fn missing(trackers: impl IntoIterator<Item = String>, known: &[String]) -> Vec<String> {
+    trackers.into_iter().filter(|tracker| !known.contains(tracker)).collect()
+}
+
 #[async_trait::async_trait]
 impl TorrentBackend for LibtorrentBackend {
     type Handle = LibtorrentTorrentHandle;
@@ -708,8 +713,11 @@ impl TorrentBackend for LibtorrentBackend {
         // Background: Rank trackers and re-apply
         let mut rank_handle = handle.clone();
         tokio::spawn(async move {
-            let ranked = TrackerProber::rank_trackers(final_trackers).await;
+            let mut ranked = TrackerProber::rank_trackers(final_trackers).await;
             if rank_handle.is_valid() {
+                // Those learned from a source while the others were being ranked.
+                let now = rank_handle.trackers().into_iter().map(|tracker| tracker.url);
+                ranked.extend(missing(now, &ranked));
                 rank_handle.replace_trackers(&ranked);
                 tracing::debug!(
                     "Trackers ranked and updated for {}",
@@ -834,4 +842,13 @@ impl TorrentBackend for LibtorrentBackend {
 fn magnet_info_hash(url: &str) -> Option<String> {
     let hash = url.split_once("urn:btih:")?.1.split('&').next()?;
     (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    #[test]
+    fn a_tracker_learned_later_is_kept_once() {
+        let trackers = |names: &str| names.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(super::missing(trackers("a b c"), &trackers("c a")), ["b"]);
+    }
 }

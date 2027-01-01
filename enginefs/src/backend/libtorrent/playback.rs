@@ -379,15 +379,23 @@ impl TorrentPlaybackState {
     }
 
     /// First and last piece of the watched files, and the priority their pieces go back to.
-    fn baselines(&self, layout: Option<&Arc<TorrentLayout>>) -> Vec<(i32, i32, i32)> {
+    /// Of a film that does not fit on the disk, only the part being watched is wanted.
+    fn baselines(&self, info_hash: &str, layout: Option<&Arc<TorrentLayout>>) -> Vec<(i32, i32, i32)> {
         let Some(layout) = layout else {
             return Vec::new();
         };
+        let passing = crate::passing::part(info_hash);
         self.watched
             .iter()
             .filter_map(|(file_idx, watched)| {
                 let file = layout.files.get(*file_idx)?;
-                Some((file.first_piece, file.last_piece, watched.priority))
+                let (first, last) = match &passing {
+                    Some((idx, part)) if idx == file_idx => {
+                        crate::passing::pieces(part, file.offset.max(0) as u64, layout.piece_length)?
+                    }
+                    _ => (file.first_piece, file.last_piece),
+                };
+                Some((first, last, watched.priority))
             })
             .collect()
     }
@@ -867,6 +875,10 @@ impl LibtorrentPlaybackCoordinator {
         entry: &TorrentPlaybackEntry,
         generation: u64,
     ) -> Result<bool> {
+        // A film that does not fit on the disk is not completed with nobody watching.
+        if crate::passing::part(info_hash).is_some() {
+            return Ok(false);
+        }
         let _operation = entry.operation.lock().await;
         let layout = entry
             .layout
@@ -1570,11 +1582,22 @@ impl LibtorrentPlaybackCoordinator {
         desired: Vec<i32>,
     ) -> Result<()> {
         self.apply_file_priorities(info_hash, &desired).await?;
-        let windows = {
+        let (windows, baselines) = {
             let mut state = entry.state.lock().await;
             state.acknowledged_priorities = Some(desired);
-            state.priority_windows.in_force()
+            (state.priority_windows.in_force(), state.baselines(info_hash, entry.layout.get()))
         };
+        if let Some((file_idx, _)) = crate::passing::part(info_hash)
+            && let Some(file) = entry.layout.get().and_then(|layout| layout.files.get(file_idx))
+        {
+            let session = self.session.read().await;
+            let mut handle = session
+                .find_torrent(info_hash)
+                .map_err(|error| anyhow!("Torrent not found: {error}"))?;
+            handle.set_piece_priorities(
+                (file.first_piece..=file.last_piece).map(|piece| (piece, baseline_priority(&baselines, piece))),
+            );
+        }
         self.apply_piece_priority_changes(info_hash, &[], &windows)
             .await
     }
@@ -1597,7 +1620,7 @@ impl LibtorrentPlaybackCoordinator {
             }
             let desired = state.file_priorities(layout.files.len())?;
             let unchanged = state.acknowledged_priorities.as_deref() == Some(desired.as_slice());
-            (desired, unchanged, state.baselines(Some(layout)))
+            (desired, unchanged, state.baselines(info_hash, Some(layout)))
         };
         self.apply_piece_priority_changes(info_hash, &baselines, &released)
             .await?;
@@ -1800,7 +1823,7 @@ impl LibtorrentPlaybackCoordinator {
             if !state.is_watched(file_idx, generation) {
                 return Ok(false);
             }
-            let baselines = state.baselines(entry.layout.get());
+            let baselines = state.baselines(info_hash, entry.layout.get());
             let changes = state
                 .priority_windows
                 .replace((file_idx, stream_id), assignments);
@@ -1986,7 +2009,7 @@ impl LibtorrentPlaybackCoordinator {
                     };
                     state.schedule_idle_if_needed(Instant::now());
                     (
-                        state.baselines(entry.layout.get()),
+                        state.baselines(&info_hash, entry.layout.get()),
                         changes,
                         state.active_playback_permits(),
                     )

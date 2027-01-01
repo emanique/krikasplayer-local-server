@@ -60,11 +60,17 @@ pub async fn get_device(Path(dev_id): Path<String>) -> impl IntoResponse {
 }
 
 pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
-    let video_url = params.video;
+    // ffmpeg also opens files of this computer.
+    let video_url = match url::Url::parse(&params.video) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url.to_string(),
+        _ => return (StatusCode::BAD_REQUEST, "Only http and https videos are converted").into_response(),
+    };
     let offset = params.time.unwrap_or(0.0);
     let is_fmp4 = params.fmp4.is_some();
 
     let mut args = vec![
+        "-protocol_whitelist".to_string(),
+        "http,https,httpproxy,tcp,tls,crypto".to_string(),
         "-copyts".to_string(),
         "-ss".to_string(),
         offset.to_string(),

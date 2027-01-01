@@ -162,6 +162,11 @@ impl AppState {
                 );
                 settings.bt_max_connections = enginefs::backend::DEFAULT_BT_MAX_CONNECTIONS;
             }
+            // Saved by an older version, where zero was "no limit": its films must not be deleted.
+            if !settings.cache_zero_is_off && settings.cache_size <= 0.0 {
+                settings.cache_size = crate::routes::system::NO_CACHE_LIMIT;
+            }
+            settings.cache_zero_is_off = true;
             // The default list was the "best" one; installs that kept it follow the new default,
             // and fetch it now rather than at the next daily refresh.
             if settings.trackers_source_url.ends_with("/ngosang/trackerslist/master/trackers_best.txt") {
@@ -298,5 +303,26 @@ impl enginefs::TrackerStorage for TrackerStorageBridge {
                 tracing::debug!("Saved cached trackers to settings");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod cache_zero_tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_of_an_older_version_keeps_its_films() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = ServerSettings::default();
+        let mut saved = serde_json::to_value(&defaults).unwrap();
+        saved["cacheSize"] = 0.0.into();
+        std::fs::write(&path, saved.to_string()).unwrap();
+        assert_eq!(AppState::load_settings(dir.path(), &defaults).cache_size, 0.0);
+
+        saved.as_object_mut().unwrap().remove("cacheZeroIsOff");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let loaded = AppState::load_settings(dir.path(), &defaults);
+        assert!(loaded.cache_size > 0.0 && loaded.cache_zero_is_off);
     }
 }

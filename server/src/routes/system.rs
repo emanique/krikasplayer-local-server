@@ -29,6 +29,9 @@ async fn combined_engine_stats(
     engines
 }
 
+/// Bytes: 1 TB.
+pub(crate) const NO_CACHE_LIMIT: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+
 #[derive(serde::Deserialize)]
 pub struct StatsParams {
     pub sys: Option<String>, // "1"
@@ -96,6 +99,9 @@ pub struct ServerSettings {
     pub cache_root: String,
     #[serde(rename = "cacheSize")]
     pub cache_size: f64,
+    /// Up to 1.1.1 a size of zero was saved for "no limit". Since then it is no cache at all.
+    #[serde(rename = "cacheZeroIsOff", default)]
+    pub cache_zero_is_off: bool,
     #[serde(rename = "proxyStreamsEnabled")]
     pub proxy_streams_enabled: bool,
     #[serde(rename = "btMaxConnections")]
@@ -410,6 +416,7 @@ impl Default for ServerSettings {
             server_version: crate::VERSION.to_string(),
             cache_root,
             cache_size: 10.0 * 1024.0 * 1024.0 * 1024.0, // 10GB
+            cache_zero_is_off: true,
             proxy_streams_enabled: false,
             bt_max_connections: enginefs::backend::DEFAULT_BT_MAX_CONNECTIONS,
             bt_handshake_timeout: 20000,
@@ -499,7 +506,8 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         }
         if let Some(v) = obj.get("cacheSize") {
             if v.is_null() {
-                settings.cache_size = 0.0;
+                // No limit. Zero is no cache.
+                settings.cache_size = NO_CACHE_LIMIT;
             } else if let Some(n) = v.as_f64() {
                 settings.cache_size = n;
             }

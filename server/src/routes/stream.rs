@@ -10,18 +10,21 @@ use axum::{
 use axum::http::HeaderMap;
 use enginefs::backend::{HotFilePriorityPlan, TorrentHandle, priorities::PlaybackIntent};
 use futures_util::Stream;
+#[cfg(not(unix))]
 use std::path::Path as FsPath;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+#[cfg(not(unix))]
+use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Guard that calls on_stream_end when dropped.
-struct StreamLifecycleGuard {
+pub(crate) struct StreamLifecycleGuard {
     engine: Arc<enginefs::EngineFS>,
     info_hash: String,
     file_idx: usize,
@@ -138,6 +141,18 @@ impl Drop for MetadataResolutionGuard {
 
 fn parse_trackers(query_str: Option<&str>) -> Vec<String> {
     compat::normalize_tracker_sources(compat::query_values(query_str, "tr"))
+}
+
+/// A player asks how a film is going before it plays it, and that question does not say where the film
+/// was found. The trackers of the source come with the first request to play, and without them a film
+/// may never find anyone to download from.
+async fn learn_trackers<H: TorrentHandle>(engine: &enginefs::engine::Engine<H>, query_str: Option<&str>) {
+    let trackers = parse_trackers(query_str);
+    if !trackers.is_empty()
+        && let Err(error) = engine.handle.add_trackers(trackers).await
+    {
+        tracing::warn!(info_hash = %engine.info_hash, %error, "trackers of the source not added");
+    }
 }
 
 #[derive(Default)]
@@ -257,11 +272,15 @@ fn content_type_for_name(name: &str) -> &'static str {
 // start, each of which would otherwise re-run it on a tokio worker thread.
 // Free space does not change meaningfully between those, so cache the result
 // per root with a short TTL.
+#[cfg(not(unix))]
 type DiskSpaceCache =
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Instant, Option<u64>)>>;
+#[cfg(not(unix))]
 static DISK_SPACE_CACHE: std::sync::OnceLock<DiskSpaceCache> = std::sync::OnceLock::new();
+#[cfg(not(unix))]
 const DISK_SPACE_CACHE_TTL: Duration = Duration::from_secs(3);
 
+#[cfg(not(unix))]
 pub(crate) fn available_space_for_path(path: &FsPath) -> Option<u64> {
     let cache =
         DISK_SPACE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -279,6 +298,7 @@ pub(crate) fn available_space_for_path(path: &FsPath) -> Option<u64> {
     value
 }
 
+#[cfg(not(unix))]
 fn available_space_for_path_uncached(path: &FsPath) -> Option<u64> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best_match_len = 0usize;
@@ -296,67 +316,6 @@ fn available_space_for_path_uncached(path: &FsPath) -> Option<u64> {
     }
 
     best_available
-}
-
-fn ensure_download_disk_ready(
-    root: &FsPath,
-    file_name: &str,
-    file_size: u64,
-    requested_len: u64,
-    is_partial: bool,
-) -> Result<(), String> {
-    std::fs::create_dir_all(root).map_err(|e| {
-        format!(
-            "download cache path is not writable: {} ({})",
-            root.display(),
-            e
-        )
-    })?;
-
-    let probe_path = root.join(".write-test");
-    std::fs::write(&probe_path, b"ok").map_err(|e| {
-        format!(
-            "download cache path is not writable: {} ({})",
-            root.display(),
-            e
-        )
-    })?;
-    let _ = std::fs::remove_file(&probe_path);
-
-    let existing_len = root
-        .join(file_name)
-        .metadata()
-        .map(|metadata| metadata.len().min(file_size))
-        .unwrap_or(0);
-    let remaining = file_size.saturating_sub(existing_len);
-    let safety_margin = 512 * 1024 * 1024u64;
-    let required = if is_partial {
-        requested_len.min(safety_margin)
-    } else {
-        remaining.saturating_add(safety_margin)
-    };
-
-    let available = available_space_for_path(root).ok_or_else(|| {
-        format!(
-            "could not determine available disk space for download cache: {}",
-            root.display()
-        )
-    })?;
-
-    if available < required {
-        return Err(format!(
-            "insufficient download cache space: available={} required={} root={}",
-            available,
-            required,
-            root.display()
-        ));
-    }
-
-    Ok(())
-}
-
-fn disk_space_check_treats_as_partial(is_download: bool, is_partial: bool) -> bool {
-    !is_download || is_partial
 }
 
 pub async fn head_stream_video(
@@ -377,6 +336,7 @@ pub async fn head_stream_video(
     };
 
     let engine = if let Some(e) = engine_fs.get_engine(&info_hash).await {
+        learn_trackers(&e, query_str.as_deref()).await;
         e
     } else {
         let trackers = parse_trackers(query_str.as_deref());
@@ -488,12 +448,12 @@ pub async fn stream_video(
     let query = PlaybackQuery::parse(query_str.as_deref());
     let is_download = query.download;
     let prefer_disk_stream = state.download_engine_disk_backed;
-    let mut engine_fs = if prefer_disk_stream {
+    let engine_fs = if prefer_disk_stream {
         state.download_engine.clone()
     } else {
         state.engine.clone()
     };
-    let mut download_storage_mode = if prefer_disk_stream {
+    let download_storage_mode = if prefer_disk_stream {
         "diskBacked"
     } else {
         "memoryOnly"
@@ -507,10 +467,13 @@ pub async fn stream_video(
     );
 
     // Try to get existing engine, or auto-create from info hash
+    let mut is_new = false;
     let mut engine = if let Some(e) = engine_fs.get_engine(&info_hash).await {
         tracing::debug!(stream_id, "stream_video engine found in cache");
+        learn_trackers(&e, query_str.as_deref()).await;
         e
     } else {
+        is_new = true;
         // Auto-create engine from magnet link
         tracing::debug!(
             stream_id,
@@ -538,8 +501,8 @@ pub async fn stream_video(
         }
     };
 
-    let mut _metadata_resolution = MetadataResolutionGuard::acquire(&engine).await;
-    let mut files = engine.handle.get_files().await;
+    let metadata_resolution = MetadataResolutionGuard::acquire(&engine).await;
+    let files = engine.handle.get_files().await;
     let candidates = files
         .iter()
         .enumerate()
@@ -549,7 +512,7 @@ pub async fn stream_video(
             length: file.length,
         })
         .collect::<Vec<_>>();
-    let mut idx = match compat::resolve_file_idx(&requested_idx, &candidates, &query.filters) {
+    let idx = match compat::resolve_file_idx(&requested_idx, &candidates, &query.filters) {
         Ok(idx) => idx,
         Err(err) => {
             tracing::warn!(
@@ -571,14 +534,14 @@ pub async fn stream_video(
         );
         return (StatusCode::NOT_FOUND, "File not found").into_response();
     };
-    let mut size = file_info.length;
-    let mut name = file_info.name.clone();
+    let size = file_info.length;
+    let name = file_info.name.clone();
 
     let range_header = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let (mut start, mut end, mut is_partial) = if let Some(range) = &range_header {
+    let (start, end, is_partial) = if let Some(range) = &range_header {
         if let Some((start, end)) = parse_range(range, size) {
             (start, end, true)
         } else {
@@ -594,122 +557,27 @@ pub async fn stream_video(
     } else {
         (0, size.saturating_sub(1), false)
     };
-    let mut requested_content_length = if size == 0 {
+    let requested_content_length = if size == 0 {
         0
     } else {
         end.saturating_sub(start) + 1
     };
-    if prefer_disk_stream
-        && let Err(err) = ensure_download_disk_ready(
-            &engine_fs.download_dir,
-            &name,
-            size,
-            requested_content_length,
-            disk_space_check_treats_as_partial(is_download, is_partial),
-        )
-    {
-        tracing::warn!(
-            stream_id,
-            info_hash = %info_hash,
-            file_idx = idx,
-            error = %err,
-            "disk-backed stream unavailable; switching this request to memory-only mode"
-        );
-        engine_fs = state.engine.clone();
-        download_storage_mode = "memoryOnlyLowDiskFallback";
-
-        engine = if let Some(e) = engine_fs.get_engine(&info_hash).await {
-            tracing::debug!(
-                stream_id,
-                "stream_video fallback memory engine found in cache"
-            );
-            e
-        } else {
-            let trackers = parse_trackers(query_str.as_deref());
-            let magnet = format!("magnet:?xt=urn:btih:{}", info_hash);
-            let source = enginefs::backend::TorrentSource::Url(magnet);
-            match engine_fs.add_torrent(source, Some(trackers.clone())).await {
-                Ok(e) => {
-                    tracing::debug!(
-                        stream_id,
-                        "stream_video fallback memory engine created successfully"
-                    );
-                    e
-                }
-                Err(e) => {
-                    tracing::error!(
-                        stream_id,
-                        error = %e,
-                        "stream_video failed to create fallback memory engine"
-                    );
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to create fallback memory engine: {}", e),
-                    )
-                        .into_response();
-                }
+    let passing = prefer_disk_stream
+        && !is_download
+        && match crate::passing::prepare(&state, &info_hash, idx, size, start, is_new, parse_trackers(query_str.as_deref())).await {
+            Ok(None) => false,
+            Ok(Some(None)) => true,
+            Ok(Some(Some(fresh))) => {
+                engine = fresh;
+                true
+            }
+            Err(error) => {
+                tracing::error!(stream_id, %error, "the film does not fit, and its part could not be prepared");
+                return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
             }
         };
-
-        _metadata_resolution = MetadataResolutionGuard::acquire(&engine).await;
-        files = engine.handle.get_files().await;
-        let candidates = files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| compat::FileCandidate {
-                index,
-                name: file.name.clone(),
-                length: file.length,
-            })
-            .collect::<Vec<_>>();
-        idx = match compat::resolve_file_idx(&requested_idx, &candidates, &query.filters) {
-            Ok(idx) => idx,
-            Err(err) => {
-                tracing::warn!(
-                    stream_id,
-                    info_hash = %info_hash,
-                    requested_idx = %requested_idx,
-                    error = %err,
-                    "stream_video fallback memory engine could not resolve file index"
-                );
-                return (StatusCode::NOT_FOUND, err).into_response();
-            }
-        };
-        let Some(file_info) = files.get(idx) else {
-            tracing::warn!(
-                stream_id,
-                info_hash = %info_hash,
-                file_idx = idx,
-                "stream_video fallback memory file index not found before stream start"
-            );
-            return (StatusCode::NOT_FOUND, "File not found").into_response();
-        };
-        size = file_info.length;
-        name = file_info.name.clone();
-
-        (start, end, is_partial) = if let Some(range) = &range_header {
-            if let Some((start, end)) = parse_range(range, size) {
-                (start, end, true)
-            } else {
-                tracing::warn!(
-                    stream_id,
-                    info_hash = %info_hash,
-                    file_idx = idx,
-                    range = %range,
-                    "stream_video fallback memory invalid range header"
-                );
-                return (StatusCode::RANGE_NOT_SATISFIABLE, "Range Not Satisfiable")
-                    .into_response();
-            }
-        } else {
-            (0, size.saturating_sub(1), false)
-        };
-        requested_content_length = if size == 0 {
-            0
-        } else {
-            end.saturating_sub(start) + 1
-        };
-    }
+    drop(metadata_resolution);
+    let _metadata_resolution = MetadataResolutionGuard::acquire(&engine).await;
     let start_offset_hint = start;
     // Parse priority from enginefs-prio header
     let priority: u8 = if let Some(prio_val) = headers.get("enginefs-prio") {
@@ -870,6 +738,21 @@ pub async fn stream_video(
         }
         compat::add_dlna_headers(&mut res_headers);
 
+        if passing {
+            let view = crate::passing::View {
+                engines: engine_fs.clone(),
+                info_hash: info_hash.clone(),
+                file_idx: idx,
+                size,
+                start,
+                end: start + content_length,
+                trackers: parse_trackers(query_str.as_deref()),
+            };
+            let body = Body::from_stream(crate::passing::read(state.clone(), view, file, lifecycle));
+            let status = if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+            return (status, res_headers, body).into_response();
+        }
+
         // Limit the body to the requested range while the reader waits asynchronously
         // for torrent pieces that have not arrived yet.
         let reader = file.take(content_length);
@@ -1003,21 +886,6 @@ mod tests {
         assert_eq!(parse_range("bytes=9-1", 10), None);
         assert_eq!(parse_range("bytes=10-11", 10), None);
         assert_eq!(parse_range("bytes=0-0", 0), None);
-    }
-
-    #[test]
-    fn accepts_small_partial_download_when_cache_root_is_writable() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        ensure_download_disk_ready(temp.path(), "movie.mkv", 10 * 1024 * 1024, 1, true)
-            .expect("writable temp dir should pass partial request safety check");
-    }
-
-    #[test]
-    fn normal_playback_uses_partial_disk_space_policy() {
-        assert!(disk_space_check_treats_as_partial(false, false));
-        assert!(disk_space_check_treats_as_partial(false, true));
-        assert!(disk_space_check_treats_as_partial(true, true));
-        assert!(!disk_space_check_treats_as_partial(true, false));
     }
 
     #[test]

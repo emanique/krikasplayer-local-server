@@ -38,6 +38,16 @@ fn broker_slice_bounds(
     (len != 0).then_some((offset, offset + len))
 }
 
+/// True when a whole page of `bytes`, read from `position` of a file, is empty.
+fn may_have_a_hole(bytes: &[u8], position: u64) -> bool {
+    const PAGE: usize = 4096;
+    let skip = (PAGE - (position % PAGE as u64) as usize) % PAGE;
+    bytes
+        .get(skip..)
+        .is_some_and(|pages| pages.chunks_exact(PAGE).any(|page| page.iter().all(|&byte| byte == 0)))
+        || (bytes.len() < PAGE && bytes.iter().all(|&byte| byte == 0))
+}
+
 fn piece_is_missing(presence: &[u8], first: i32, piece: i32) -> bool {
     usize::try_from(piece.saturating_sub(first))
         .ok()
@@ -731,6 +741,13 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
                 let Some(file) = self.file.as_mut() else {
                     return Poll::Pending;
                 };
+                // A read that was under way when the piece came from libtorrent has to end first:
+                // the file refuses to seek until then.
+                match Pin::new(&mut *file).poll_complete(cx) {
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
                 if let Err(error) = Pin::new(file).start_seek(std::io::SeekFrom::Start(target)) {
                     return Poll::Ready(Err(error));
                 }
@@ -779,11 +796,9 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
         };
         self.file_cursor = self.file_cursor.saturating_add(read as u64);
 
-        if read == 0
-            || (self.current_pos == 0
-                && !self.first_read_logged
-                && self.scratch[..read].iter().all(|&byte| byte == 0))
-        {
+        // A piece is verified before all of it reaches the file, where the rest is still a hole.
+        // Libtorrent itself has the right bytes.
+        if read == 0 || may_have_a_hole(&self.scratch[..read], self.current_pos) {
             self.request_piece_from_libtorrent(piece);
             self.schedule_retry(cx, Duration::from_millis(25));
             return Poll::Pending;
@@ -847,7 +862,18 @@ impl Drop for LibtorrentDiskFileStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{broker_slice_bounds, forward_window_end};
+    use super::{broker_slice_bounds, forward_window_end, may_have_a_hole};
+
+    #[test]
+    fn an_empty_page_may_be_a_hole() {
+        let mut bytes = vec![1u8; 20_000];
+        assert!(!may_have_a_hole(&bytes, 0));
+        bytes[4096..8192].fill(0);
+        assert!(may_have_a_hole(&bytes, 0));
+        assert!(!may_have_a_hole(&bytes, 100), "zeros across two pages");
+        assert!(may_have_a_hole(&bytes, 4096 * 3));
+        assert!(may_have_a_hole(&[0; 10], 5));
+    }
 
     #[test]
     fn broker_slices_a_file_that_starts_inside_a_shared_piece() {

@@ -477,6 +477,66 @@ async fn handle_resume(State(state): State<AppState>, Path(hash): Path<String>) 
     Json(json!({ "infoHash": hash, "state": "downloading" })).into_response()
 }
 
+/// Takes a torrent out of the cache: its files, its subtitles and its pin. False when it is not there.
+pub(crate) async fn forget(state: &AppState, hash: &str) -> bool {
+    state.engine.drop_torrent(hash).await;
+    state.download_engine.drop_torrent(hash).await;
+    let root = cache_root(state).await;
+    let Some(entry) = scan(&root).into_iter().find(|e| e.hash == hash) else {
+        return false;
+    };
+    let meta = torrent_dir(&root).join(".metadata");
+    let mut removed = 0usize;
+    for p in &entry.paths {
+        let r = if p.is_dir() { tokio::fs::remove_dir_all(p).await } else { tokio::fs::remove_file(p).await };
+        if r.is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = tokio::fs::remove_file(meta.join(format!("{hash}.torrent"))).await;
+    let _ = tokio::fs::remove_dir_all(meta.join("subtitles").join(hash)).await;
+    let mut pins = load_pins(&state.config_dir);
+    if pins.remove(hash) {
+        save_pins(&state.config_dir, &pins);
+    }
+    tracing::info!(hash, name = entry.name, removed, "deleted from the cache");
+    true
+}
+
+/// Torrents that may leave the cache, those untouched for longer first: not pinned, not being watched
+/// and not being downloaded. Being in the session is not enough to stay: it also holds films already left.
+pub(crate) async fn unused(state: &AppState) -> Vec<String> {
+    let root = cache_root(state).await;
+    let pins = load_pins(&state.config_dir);
+    let mut in_use = playing_hashes(state).await;
+    for engine in [&state.engine, &state.download_engine] {
+        let leases = engine.stream_activity_snapshot().await.active_playback_leases;
+        in_use.extend(leases.into_iter().map(|lease| lease.info_hash.to_lowercase()));
+        in_use.extend(engine.background_downloads().await);
+    }
+    let mut found: Vec<_> = scan(&root)
+        .into_iter()
+        .filter(|e| !pins.contains(&e.hash) && !in_use.contains(&e.hash))
+        .map(|e| (disk_usage(&e.paths).1, e.hash))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, hash)| hash).collect()
+}
+
+/// Downloads with nobody watching go on only for pinned films.
+pub(crate) async fn stop_unpinned_downloads(state: &AppState) {
+    let engines = state.stream_engine();
+    let pins = load_pins(&state.config_dir);
+    for hash in engines.background_downloads().await {
+        if !pins.contains(&hash)
+            && let Some(torrent) = engines.get_engine(&hash).await
+            && let Err(error) = torrent.handle.stop_background().await
+        {
+            tracing::warn!(hash, %error, "background download not stopped");
+        }
+    }
+}
+
 async fn handle_delete(State(state): State<AppState>, Path(hash): Path<String>) -> Response {
     let hash = hash.to_lowercase();
     if !valid_hash(&hash) {
@@ -489,27 +549,9 @@ async fn handle_delete(State(state): State<AppState>, Path(hash): Path<String>) 
     if playing_hashes(&state).await.contains(&hash) {
         return (StatusCode::CONFLICT, "this film is being watched now").into_response();
     }
-    state.engine.drop_torrent(&hash).await;
-    state.download_engine.drop_torrent(&hash).await;
-    let root = cache_root(&state).await;
-    let Some(entry) = scan(&root).into_iter().find(|e| e.hash == hash) else {
+    if !forget(&state, &hash).await {
         return (StatusCode::NOT_FOUND, "not in the cache").into_response();
-    };
-    let meta = torrent_dir(&root).join(".metadata");
-    let mut removed = 0usize;
-    for p in &entry.paths {
-        let r = if p.is_dir() { tokio::fs::remove_dir_all(p).await } else { tokio::fs::remove_file(p).await };
-        if r.is_ok() {
-            removed += 1;
-        }
     }
-    let _ = tokio::fs::remove_file(meta.join(format!("{hash}.torrent"))).await;
-    let _ = tokio::fs::remove_dir_all(meta.join("subtitles").join(&hash)).await;
-    let mut pins = load_pins(&state.config_dir);
-    if pins.remove(&hash) {
-        save_pins(&state.config_dir, &pins);
-    }
-    tracing::info!(hash, name = entry.name, removed, "deleted from the cache");
     Json(json!({ "infoHash": hash, "deleted": true })).into_response()
 }
 

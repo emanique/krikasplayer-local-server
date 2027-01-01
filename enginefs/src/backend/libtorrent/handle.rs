@@ -168,8 +168,10 @@ impl TorrentHandleTrait for LibtorrentTorrentHandle {
             .map_err(|e| anyhow!("Torrent not found: {}", e))?;
         self.label_memory_storage();
 
+        // Asked at every request of a player: a tracker already there is not announced to again.
+        let known: Vec<String> = handle.trackers().into_iter().map(|tracker| tracker.url).collect();
         // Add trackers with tier based on position (faster trackers first get lower tier = higher priority)
-        for (idx, tracker) in trackers.iter().enumerate() {
+        for (idx, tracker) in super::missing(trackers, &known).iter().enumerate() {
             handle.add_tracker(tracker, idx as i32);
         }
         Ok(())
