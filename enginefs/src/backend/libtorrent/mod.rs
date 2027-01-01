@@ -517,8 +517,11 @@ impl LibtorrentBackend {
                             metadata_path.join(format!("{}.torrent", info_hash.to_lowercase()));
                         if !cache_file.exists() {
                             let metadata = handle.get_metadata();
-                            if !metadata.is_empty() && std::fs::write(&cache_file, metadata).is_ok()
-                            {
+                            let saved = !metadata.is_empty()
+                                && tokio::task::spawn_blocking(move || keep_metadata(&cache_file, &metadata))
+                                    .await
+                                    .is_ok_and(|saved| saved.is_ok());
+                            if saved {
                                 tracing::info!(
                                     "Instant Loading: Saved metadata for {} to cache.",
                                     info_hash
@@ -600,6 +603,27 @@ impl LibtorrentBackend {
     }
 }
 
+/// Writes the metadata of a torrent whole or not at all, also when the device is switched off meanwhile.
+fn keep_metadata(file: &std::path::Path, metadata: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let part = file.with_extension("part");
+    let mut out = std::fs::File::create(&part)?;
+    out.write_all(metadata)?;
+    out.sync_all()?;
+    std::fs::rename(part, file)
+}
+
+/// The metadata kept for a torrent. A file that is not whole is deleted: it is then asked for again.
+fn kept_metadata(file: &std::path::Path, info_hash: &str) -> Option<Vec<u8>> {
+    let data = std::fs::read(file).ok()?;
+    let whole = libtorrent_sys::torrent_data_summary(&data).is_some();
+    if !whole {
+        tracing::warn!(info_hash, "the metadata kept is not whole: it is asked for again");
+        let _ = std::fs::remove_file(file);
+    }
+    whole.then_some(data)
+}
+
 /// Those of `trackers` that are not in `known`.
 pub(crate) fn missing(trackers: impl IntoIterator<Item = String>, known: &[String]) -> Vec<String> {
     trackers.into_iter().filter(|tracker| !known.contains(tracker)).collect()
@@ -640,31 +664,25 @@ impl TorrentBackend for LibtorrentBackend {
                     let info_hash = magnet_info_hash(&url).unwrap_or_default();
                     let cache_file = self.metadata_path.join(format!("{}.torrent", info_hash));
 
-                    if cache_file.exists() {
-                        if let Ok(cached_data) = std::fs::read(&cache_file) {
-                            tracing::info!(
-                                "Instant Loading: Found cached metadata for {}. Skipping magnet resolution.",
-                                info_hash
-                            );
-                            let mut p = params.clone();
-                            p.torrent_data = cached_data;
-                            p.save_path = save_path;
-                            p.paused = true;
-                            p.auto_managed = false;
-                            // Inject known trackers immediately
-                            for &t in DEFAULT_TRACKERS {
-                                if !p.trackers.contains(&t.to_string()) {
-                                    p.trackers.push(t.to_string());
-                                }
+                    if let Some(cached_data) = kept_metadata(&cache_file, &info_hash) {
+                        tracing::info!(
+                            "Instant Loading: Found cached metadata for {}. Skipping magnet resolution.",
+                            info_hash
+                        );
+                        let mut p = params.clone();
+                        p.torrent_data = cached_data;
+                        p.save_path = save_path;
+                        p.paused = true;
+                        p.auto_managed = false;
+                        // Inject known trackers immediately
+                        for &t in DEFAULT_TRACKERS {
+                            if !p.trackers.contains(&t.to_string()) {
+                                p.trackers.push(t.to_string());
                             }
-                            session
-                                .add_torrent(&p)
-                                .map_err(|e| anyhow!("Failed to add torrent from cache: {}", e))?
-                        } else {
-                            session
-                                .add_magnet(&url, &save_path)
-                                .map_err(|e| anyhow!("Failed to add magnet: {}", e))?
                         }
+                        session
+                            .add_torrent(&p)
+                            .map_err(|e| anyhow!("Failed to add torrent from cache: {}", e))?
                     } else {
                         session
                             .add_magnet(&url, &save_path)
@@ -850,5 +868,20 @@ mod tracker_tests {
     fn a_tracker_learned_later_is_kept_once() {
         let trackers = |names: &str| names.split(' ').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(super::missing(trackers("a b c"), &trackers("c a")), ["b"]);
+    }
+
+    #[test]
+    fn metadata_cut_short_is_asked_for_again() {
+        let file = std::env::temp_dir().join(format!("krikas-metadata-{}.torrent", std::process::id()));
+        let mut whole = b"d4:infod6:lengthi1e4:name4:film12:piece lengthi16384e6:pieces20:".to_vec();
+        whole.extend([1; 20]);
+        whole.extend(b"ee");
+        super::keep_metadata(&file, &whole).unwrap();
+        assert_eq!(super::kept_metadata(&file, "x"), Some(whole.clone()));
+        for cut in [0, 40] {
+            std::fs::write(&file, &whole[..cut]).unwrap();
+            assert_eq!(super::kept_metadata(&file, "x"), None);
+            assert!(!file.exists());
+        }
     }
 }

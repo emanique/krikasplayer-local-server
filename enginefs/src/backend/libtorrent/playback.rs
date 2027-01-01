@@ -18,7 +18,8 @@ use super::{LibtorrentStorageMode, LibtorrentTorrentHandle};
 
 const IDLE_PAUSE_GRACE: Duration = Duration::from_secs(15);
 const HLS_ACTIVITY_TTL: Duration = Duration::from_secs(15);
-const FILE_PRIORITY_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Libtorrent changes the priorities behind the writes that are waiting: on a slow disk that takes seconds.
+const FILE_PRIORITY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const PAUSE_QUIET_CONFIRMATION: Duration = Duration::from_millis(500);
 const PAUSE_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -1640,7 +1641,7 @@ impl LibtorrentPlaybackCoordinator {
             if handle.status().is_seeding {
                 // Libtorrent documents file-priority changes as no-ops for a
                 // seed. A normal pause still makes the torrent network-silent,
-                // so avoid waiting two seconds for an alert that cannot exist.
+                // so avoid waiting for an alert that cannot exist.
                 tracing::debug!(
                     info_hash = %info_hash,
                     file_count = priorities.len(),

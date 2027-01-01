@@ -38,14 +38,43 @@ fn broker_slice_bounds(
     (len != 0).then_some((offset, offset + len))
 }
 
-/// True when a whole page of `bytes`, read from `position` of a file, is empty.
-fn may_have_a_hole(bytes: &[u8], position: u64) -> bool {
+/// True when part of `bytes`, read from a file that is still being written, may be a part that is
+/// not there yet. Such a part is all zeros: it reaches an end of `bytes`, or is at least a page long.
+/// A film has such zeros too, and then the same bytes only come from libtorrent instead.
+fn may_have_a_hole(bytes: &[u8]) -> bool {
     const PAGE: usize = 4096;
-    let skip = (PAGE - (position % PAGE as u64) as usize) % PAGE;
-    bytes
-        .get(skip..)
-        .is_some_and(|pages| pages.chunks_exact(PAGE).any(|page| page.iter().all(|&byte| byte == 0)))
-        || (bytes.len() < PAGE && bytes.iter().all(|&byte| byte == 0))
+    // A run of zeros a page long always covers one of these halves of a page.
+    bytes.first() == Some(&0)
+        || bytes.last() == Some(&0)
+        || bytes
+            .chunks_exact(PAGE / 2)
+            .any(|half| half.iter().all(|&byte| byte == 0))
+}
+
+/// Ready when the next read of `file` starts at `target`. `target` may have moved on since the last
+/// call, when bytes came from libtorrent in between: a seek to the old place is then followed by another.
+fn poll_file_at(
+    file: &mut tokio::fs::File,
+    cursor: &mut u64,
+    seek_pending: &mut bool,
+    target: u64,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<std::io::Result<()>> {
+    use tokio::io::AsyncSeek;
+
+    while *seek_pending || *cursor != target {
+        // Also ends a read that was under way: the file refuses to seek until then.
+        let position = std::task::ready!(Pin::new(&mut *file).poll_complete(cx));
+        if *seek_pending {
+            *seek_pending = false;
+            *cursor = position?;
+            continue;
+        }
+        position?;
+        Pin::new(&mut *file).start_seek(std::io::SeekFrom::Start(target))?;
+        *seek_pending = true;
+    }
+    Poll::Ready(Ok(()))
 }
 
 fn piece_is_missing(presence: &[u8], first: i32, piece: i32) -> bool {
@@ -674,8 +703,6 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        use tokio::io::AsyncSeek;
-
         if self.playback_permit.is_cancelled() {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -735,36 +762,20 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
             }
         }
 
-        if self.file_cursor != self.current_pos {
-            if !self.seek_pending {
-                let target = self.current_pos;
-                let Some(file) = self.file.as_mut() else {
-                    return Poll::Pending;
-                };
-                // A read that was under way when the piece came from libtorrent has to end first:
-                // the file refuses to seek until then.
-                match Pin::new(&mut *file).poll_complete(cx) {
-                    Poll::Ready(Ok(_)) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
-                }
-                if let Err(error) = Pin::new(file).start_seek(std::io::SeekFrom::Start(target)) {
-                    return Poll::Ready(Err(error));
-                }
-                self.seek_pending = true;
-            }
-            let Some(file) = self.file.as_mut() else {
+        {
+            let this = self.as_mut().get_mut();
+            let Some(file) = this.file.as_mut() else {
                 return Poll::Pending;
             };
-            match Pin::new(file).poll_complete(cx) {
-                Poll::Ready(Ok(position)) => {
-                    self.file_cursor = position;
-                    self.seek_pending = false;
-                }
-                Poll::Ready(Err(error)) => {
-                    self.seek_pending = false;
-                    return Poll::Ready(Err(error));
-                }
+            match poll_file_at(
+                file,
+                &mut this.file_cursor,
+                &mut this.seek_pending,
+                this.current_pos,
+                cx,
+            ) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -798,7 +809,7 @@ impl tokio::io::AsyncRead for LibtorrentDiskFileStream {
 
         // A piece is verified before all of it reaches the file, where the rest is still a hole.
         // Libtorrent itself has the right bytes.
-        if read == 0 || may_have_a_hole(&self.scratch[..read], self.current_pos) {
+        if read == 0 || may_have_a_hole(&self.scratch[..read]) {
             self.request_piece_from_libtorrent(piece);
             self.schedule_retry(cx, Duration::from_millis(25));
             return Poll::Pending;
@@ -862,17 +873,55 @@ impl Drop for LibtorrentDiskFileStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{broker_slice_bounds, forward_window_end, may_have_a_hole};
+    use super::{broker_slice_bounds, forward_window_end, may_have_a_hole, poll_file_at};
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use tokio::io::{AsyncReadExt, AsyncSeek};
+
+    #[tokio::test]
+    async fn a_place_that_moves_on_during_a_seek_is_still_reached() {
+        let path = std::env::temp_dir().join(format!("krikas-film-{}", std::process::id()));
+        let film: Vec<u8> = (0..=255).cycle().take(4_096).collect();
+        std::fs::write(&path, &film).unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let (mut cursor, mut seek_pending) = (0, true);
+        // The seek to the old place has started, and the reader already goes on from another one.
+        Pin::new(&mut file)
+            .start_seek(std::io::SeekFrom::Start(100))
+            .unwrap();
+        poll_fn(|cx| poll_file_at(&mut file, &mut cursor, &mut seek_pending, 1_000, cx))
+            .await
+            .unwrap();
+        assert_eq!((cursor, seek_pending), (1_000, false));
+        let mut bytes = [0; 16];
+        file.read_exact(&mut bytes).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes, film[1_000..1_016]);
+    }
 
     #[test]
-    fn an_empty_page_may_be_a_hole() {
-        let mut bytes = vec![1u8; 20_000];
-        assert!(!may_have_a_hole(&bytes, 0));
-        bytes[4096..8192].fill(0);
-        assert!(may_have_a_hole(&bytes, 0));
-        assert!(!may_have_a_hole(&bytes, 100), "zeros across two pages");
-        assert!(may_have_a_hole(&bytes, 4096 * 3));
-        assert!(may_have_a_hole(&[0; 10], 5));
+    fn zeros_at_an_end_or_a_page_long_may_be_a_hole() {
+        let film = vec![1u8; 20_000];
+        assert!(!may_have_a_hole(&film));
+        for hole in [
+            0..10,
+            0..1,
+            19_990..20_000,
+            19_999..20_000,
+            5_000..9_096,
+            4_096..8_192,
+            0..20_000,
+        ] {
+            let mut bytes = film.clone();
+            bytes[hole.clone()].fill(0);
+            assert!(may_have_a_hole(&bytes), "{hole:?}");
+        }
+        let mut bytes = film;
+        bytes[5_000..6_000].fill(0);
+        assert!(
+            !may_have_a_hole(&bytes),
+            "a hole is never this short between two written parts"
+        );
     }
 
     #[test]

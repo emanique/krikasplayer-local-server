@@ -109,7 +109,10 @@ fn scan_dir(dir: &FsPath) -> Vec<CacheEntry> {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(t) = parse_torrent(&bytes) else { continue };
+        let Ok(t) = parse_torrent(&bytes) else {
+            out.extend(without_metadata(&dir, &path));
+            continue;
+        };
         rename_to_hash(&path, &t.info_hash);
         let size: u64 = t.files.iter().map(|f| f._length).sum();
         let mut tops: Vec<PathBuf> = Vec::new();
@@ -137,6 +140,15 @@ fn scan_dir(dir: &FsPath) -> Vec<CacheEntry> {
         out.push(CacheEntry { hash: t.info_hash.to_lowercase(), name, size, paths: tops });
     }
     out
+}
+
+/// A film whose metadata was cut short, when the device was switched off: it still takes space, and can be deleted.
+fn without_metadata(dir: &FsPath, metadata: &FsPath) -> Option<CacheEntry> {
+    let hash = metadata.file_stem()?.to_str().filter(|hash| valid_hash(hash))?;
+    let own = dir.join(hash);
+    let first = std::fs::read_dir(&own).ok()?.flatten().next()?;
+    let name = first.file_name().to_string_lossy().into_owned();
+    Some(CacheEntry { hash: hash.to_lowercase(), name, size: 0, paths: vec![own] })
 }
 
 /// Space that a sparse file really takes. Torrent files have their full length from the start.
@@ -1307,6 +1319,23 @@ mod series_tests {
                 first: (7, 4),
             }
         );
+    }
+
+    #[test]
+    fn a_film_without_its_metadata_can_still_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("krikas-cut-{}", std::process::id()));
+        let (hash, gone) = ("a".repeat(40), "b".repeat(40));
+        std::fs::create_dir_all(dir.join(".metadata")).unwrap();
+        std::fs::create_dir_all(dir.join(&hash)).unwrap();
+        std::fs::write(dir.join(&hash).join("film.mkv"), b"x").unwrap();
+        for hash in [&hash, &gone] {
+            std::fs::write(dir.join(".metadata").join(format!("{hash}.torrent")), b"").unwrap();
+        }
+        let found = super::scan_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].hash, found[0].name.as_str()), (&hash, "film.mkv"));
+        assert_eq!(found[0].paths, [dir.join(&hash)]);
     }
 
     #[test]
